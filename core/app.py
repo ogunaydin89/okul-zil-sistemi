@@ -1,19 +1,21 @@
-"""Wires the engine, scheduler, server, native window and tray together.
+"""Wires the engine, scheduler, server, cloud bridge, native window and tray together.
 
 Thread layout:
   * main thread    - pystray's system-tray message loop
   * scheduler      - one-second wall-clock tick
+  * cloud bridge   - outbound HTTPS bridge to sbay-ybo-pano Firestore
   * http thread(s) - the loopback control-panel server
   * app window     - chromeless Microsoft Edge --app window via window.py
 """
 import threading
 import webbrowser
 
-from . import audio, scheduler, server, store, window
+from . import audio, cloud_bridge, scheduler, server, store, window
 
 _state = {"settings": None, "schedule": None}
 _engine = None
 _sched = None
+_bridge = None
 _httpd = None
 _port = None
 _icon = None
@@ -97,6 +99,8 @@ def _quit(*_a):
         _engine.stop_all()
     except Exception:
         pass
+    if _bridge:
+        _bridge.stop()
     if _sched:
         _sched.stop()
     if _httpd:
@@ -126,20 +130,24 @@ def build_tray():
 # ---- entry -----------------------------------------------------------
 
 def main(show_panel=False, force_browser=False):
-    global _engine, _sched, _httpd, _port, _icon, _use_window
+    global _engine, _sched, _bridge, _httpd, _port, _icon, _use_window
 
     reload_from_disk()
 
     _engine = audio.AudioEngine(on_change=_refresh_tray)
     _sched = scheduler.Scheduler(_engine, get_settings, get_schedule,
                                  on_tick=_refresh_tray)
+    _bridge = cloud_bridge.CloudBridge(_engine, _sched, get_settings,
+                                       get_schedule, reload_from_disk)
 
     _httpd, _port = server.start(int(_state["settings"].get("ui_port", 8765)))
     server.Api.engine = _engine
     server.Api.scheduler = _sched
+    server.Api.bridge = _bridge
     server.Api.reload_cb = reload_from_disk
 
     _sched.start()
+    _bridge.start()
 
     _use_window = window.available() and not force_browser
     store.log_event("system", "start", "start",

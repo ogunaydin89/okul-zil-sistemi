@@ -15,16 +15,17 @@ import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import store
+from . import cloud_bridge, store
 
 UI_DIR = os.path.join(store.ROOT, "ui")
 TOKEN = secrets.token_urlsafe(24)
 
 
 class Api:
-    """Wired up by app.py; holds the live engine + scheduler."""
+    """Wired up by app.py; holds the live engine + scheduler + cloud bridge."""
     engine = None
     scheduler = None
+    bridge = None
     settings = None
     schedule = None
     reload_cb = None
@@ -86,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, store.list_audio_files())
         if path == "/api/log":
             return self._send(200, store.read_log(300))
+        if path == "/api/cloud-bridge":
+            return self._send(200, Api.bridge.status_dict() if Api.bridge else {"configured": False})
         return self._serve_static(path)
 
     def do_POST(self):
@@ -100,11 +103,29 @@ class Handler(BaseHTTPRequestHandler):
             if key not in store.SOUND_KINDS:
                 return self._send(400, {"error": "unknown sound key"})
             ok, msg = Api.engine.play(key, Api.settings, source="manual")
+            if Api.bridge:
+                Api.bridge.wake()
             return self._send(200, {"ok": ok, "message": msg, **self._state()})
 
         if path == "/api/stop":
             Api.engine.stop_all()
+            if Api.bridge:
+                Api.bridge.wake()
             return self._send(200, {"ok": True, **self._state()})
+
+        if path == "/api/cloud-bridge":
+            rt = str(body.get("refresh_token") or "").strip()
+            cloud_bridge.save_bridge_config(
+                rt,
+                project_id=body.get("project_id") or cloud_bridge.DEFAULT_PROJECT_ID,
+                api_key=body.get("api_key") or cloud_bridge.DEFAULT_API_KEY,
+            )
+            if Api.bridge:
+                Api.bridge.wake()
+            return self._send(200, {
+                "ok": True,
+                "cloud_bridge": Api.bridge.status_dict() if Api.bridge else {"configured": bool(rt)},
+            })
 
         if path == "/api/settings":
             merged = dict(Api.settings)
@@ -114,6 +135,8 @@ class Handler(BaseHTTPRequestHandler):
                                  for k in ("bell", "ceremony", "emergency")}
             store.save_settings(merged)
             Api.reload_cb()
+            if Api.bridge:
+                Api.bridge.wake()
             return self._send(200, {"ok": True, "settings": Api.settings})
 
         if path == "/api/schedule":
@@ -121,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "schedule.weekly must be an object"})
             store.save_schedule(body)
             Api.reload_cb()
+            if Api.bridge:
+                Api.bridge.wake()
             return self._send(200, {"ok": True, "schedule": Api.schedule})
 
         return self._send(404, {"error": "no such endpoint"})
@@ -152,6 +177,7 @@ class Handler(BaseHTTPRequestHandler):
                               "past": e["when"] <= now}
                              for e in events],
             "last_tick": _iso(Api.scheduler.last_tick) if Api.scheduler else None,
+            "cloud_bridge": Api.bridge.status_dict() if Api.bridge else {"configured": False},
         }
 
     def _serve_index(self):

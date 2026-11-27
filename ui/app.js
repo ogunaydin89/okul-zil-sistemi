@@ -135,6 +135,20 @@
       pill.textContent = T.paused; pill.className = "status paused";
     } else { pill.textContent = T.tracking; pill.className = "status"; }
 
+    var cbText = document.getElementById("cb-status-text");
+    if (cbText && s.cloud_bridge) {
+      if (s.cloud_bridge.connected) {
+        cbText.textContent = "🟢 Pano Bulut Bağlantısı Aktif (Son kontrol: " + (s.cloud_bridge.last_poll || "şimdi") + ")";
+        cbText.style.color = "#15803d";
+      } else if (s.cloud_bridge.configured) {
+        cbText.textContent = "🟡 Yapılandırıldı, bağlanıyor… " + (s.cloud_bridge.last_error || "");
+        cbText.style.color = "#b45309";
+      } else {
+        cbText.textContent = "⚪ Henüz bağlanmadı. Pano'dan bağlantı anahtarını yapıştırın.";
+        cbText.style.color = "#64748b";
+      }
+    }
+
     var tl = document.getElementById("timeline");
     tl.innerHTML = "";
     if (!s.today_events.length) tl.appendChild(el("div", "empty", T.no_events));
@@ -442,6 +456,19 @@
     lang = lang === "tr" ? "en" : "tr";
     applyLang();
   };
+
+  var cbSaveBtn = document.getElementById("cb-save-btn");
+  if (cbSaveBtn) {
+    cbSaveBtn.onclick = function () {
+      var inp = document.getElementById("cb-refresh-token");
+      var tok = inp ? inp.value.trim() : "";
+      api("/api/cloud-bridge", { refresh_token: tok }).then(function () {
+        if (inp) inp.value = "";
+        toast(tok ? "Bulut bağlantısı kaydedildi ✓" : "Bulut bağlantısı kaldırıldı");
+        return api("/api/state");
+      }).then(renderState).catch(function (e) { toast(e.message, true); });
+    };
+  }
 
   // ---- boot ----------------------------------------------------------
 

@@ -13,6 +13,9 @@ venv/
 # Runtime state: changes every bell, rebuilt automatically
 data/ring-log.jsonl
 data/fired-today.json
+data/cloud_bridge.json
+data/live_announcement.wav
+data/anons_chime.wav
 
 # Bundled dependencies: reinstall with requirements.txt
 lib/
