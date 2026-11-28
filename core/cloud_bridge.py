@@ -15,6 +15,9 @@ Architecture & Safeguards:
     - 30.0s Idle polling at night (17:30 - 07:30) and on Sundays.
 """
 import base64
+import ctypes
+import ctypes.wintypes
+import io
 import json
 import os
 import ssl
@@ -23,6 +26,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
+from collections import deque
 from datetime import datetime
 
 from . import store
@@ -31,12 +36,102 @@ BRIDGE_CONFIG_PATH = os.path.join(store.DATA, "cloud_bridge.json")
 DEFAULT_PROJECT_ID = "sbay-ybo-pano"
 DEFAULT_API_KEY = "AIzaSyCDWOK-JqHH3e5a1_JvsiUtV5HU21zcwbc"
 
+NIGHT_START_MINUTES = 19 * 60          # 19:00
+NIGHT_END_MINUTES = 7 * 60 + 30        # 07:30
+ROUTINE_KEYS = {"student", "teacher", "exit", "anthem_only", "anthem_1min", "anthem_2min"}
+ALLOWED_ACTIONS = {"play", "stop", "set_enabled", "set_volumes", "announce"}
+
+
+def _dpapi_protect(plaintext: str) -> str:
+    """Encrypt secret string with Windows DPAPI (CurrentUser); stdlib-only."""
+    if os.name != "nt" or not plaintext:
+        return ""
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    raw = plaintext.encode("utf-8")
+    in_buf = (ctypes.c_byte * len(raw)).from_buffer_copy(raw)
+    in_blob = DATA_BLOB(len(raw), in_buf)
+    out_blob = DATA_BLOB()
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    if not crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+        return ""
+    try:
+        enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return base64.b64encode(enc).decode("ascii")
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(b64_cipher: str) -> str:
+    """Decrypt Windows DPAPI CurrentUser blob back to UTF-8 string."""
+    if os.name != "nt" or not b64_cipher:
+        return ""
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    try:
+        raw = base64.b64decode(b64_cipher)
+    except Exception:
+        return ""
+    in_buf = (ctypes.c_byte * len(raw)).from_buffer_copy(raw)
+    in_blob = DATA_BLOB(len(raw), in_buf)
+    out_blob = DATA_BLOB()
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+        return ""
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _is_night_hours(dt=None):
+    now = dt or datetime.now()
+    mins = now.hour * 60 + now.minute
+    return mins >= NIGHT_START_MINUTES or mins < NIGHT_END_MINUTES
+
+
+def _valid_announcement_wav(wav_bytes: bytes) -> bool:
+    """Validate 16 kHz mono 16-bit PCM WAV up to 16 seconds."""
+    if not wav_bytes or len(wav_bytes) < 44 or len(wav_bytes) > 550000:
+        return False
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+            return (
+                w.getcomptype() == "NONE"
+                and w.getnchannels() == 1
+                and w.getsampwidth() == 2
+                and w.getframerate() == 16000
+                and 0 < w.getnframes() <= 16000 * 16
+            )
+    except (wave.Error, EOFError):
+        return False
+
 
 def load_bridge_config():
     try:
         with open(BRIDGE_CONFIG_PATH, encoding="utf-8") as fh:
             cfg = json.load(fh)
             if isinstance(cfg, dict):
+                enc_rt = (cfg.get("refresh_token_dpapi") or "").strip()
+                plain_rt = (cfg.get("refresh_token") or "").strip()
+                if enc_rt and os.name == "nt":
+                    dec = _dpapi_unprotect(enc_rt)
+                    if dec:
+                        cfg["refresh_token"] = dec
+                elif plain_rt and os.name == "nt":
+                    enc = _dpapi_protect(plain_rt)
+                    if enc:
+                        cfg["refresh_token_dpapi"] = enc
+                        cfg.pop("refresh_token", None)
+                        try:
+                            store._write_atomic(BRIDGE_CONFIG_PATH, cfg)
+                        except OSError:
+                            pass
+                        cfg["refresh_token"] = plain_rt
                 return cfg
     except (OSError, ValueError):
         pass
@@ -44,14 +139,21 @@ def load_bridge_config():
 
 
 def save_bridge_config(refresh_token, project_id=DEFAULT_PROJECT_ID, api_key=DEFAULT_API_KEY):
+    rt = (refresh_token or "").strip()
     cfg = {
         "project_id": (project_id or DEFAULT_PROJECT_ID).strip(),
         "api_key": (api_key or DEFAULT_API_KEY).strip(),
-        "refresh_token": (refresh_token or "").strip(),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
+    enc = _dpapi_protect(rt) if rt else ""
+    if enc:
+        cfg["refresh_token_dpapi"] = enc
+    else:
+        cfg["refresh_token"] = rt
     store._write_atomic(BRIDGE_CONFIG_PATH, cfg)
-    return cfg
+    out = dict(cfg)
+    out["refresh_token"] = rt
+    return out
 
 
 def _to_fs_val(v):
@@ -123,6 +225,8 @@ class CloudBridge(threading.Thread):
         self._last_cmd_id = ""
         self._last_state_push = 0.0
         self._last_state_hash = ""
+        self._em_times = deque(maxlen=8)
+        self._announce_times = deque(maxlen=8)
         self.connected = False
         self.last_error = ""
         self.last_poll_iso = None
@@ -205,8 +309,11 @@ class CloudBridge(threading.Thread):
                 return {}
             raise
 
-    def _patch_doc(self, cfg, token, doc_path, fields_dict):
+    def _patch_doc(self, cfg, token, doc_path, fields_dict, mask_fields=None):
         url = self._doc_url(cfg, doc_path)
+        if mask_fields:
+            qs = "&".join("updateMask.fieldPaths=" + urllib.parse.quote(f) for f in mask_fields)
+            url = url + "?" + qs
         payload = {"fields": {k: _to_fs_val(v) for k, v in fields_dict.items()}}
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
@@ -280,12 +387,29 @@ class CloudBridge(threading.Thread):
 
         self._last_cmd_id = cmd_id
         action = str(cmd_doc.get("action") or "").strip()
+        if action not in ALLOWED_ACTIONS:
+            return "ignored: " + action
         settings = self._get_settings() or {}
+        now_dt = datetime.now()
+        is_night = _is_night_hours(now_dt)
 
         if action == "play":
             key = str(cmd_doc.get("key") or "").strip()
             if key not in store.SOUND_KINDS:
                 return "error: unknown key %s" % key
+            if is_night and key in ROUTINE_KEYS:
+                store.log_event("blocked", "remote", key, "night lock blocked routine bell")
+                return "blocked: night lock (19:00-07:30)"
+            if key.startswith("em_"):
+                if is_night and cmd_doc.get("nightOverride") is not True:
+                    store.log_event("blocked", "remote", key, "night emergency requires nightOverride")
+                    return "blocked: night lock override required"
+                now_mono = time.monotonic()
+                while self._em_times and now_mono - self._em_times[0] > 60.0:
+                    self._em_times.popleft()
+                if len(self._em_times) >= 1:
+                    return "blocked: rate limit (em_*)"
+                self._em_times.append(now_mono)
             ok, msg = self._engine.play(key, settings, source="pano-remote")
             return "ok: %s (%s)" % (key, msg) if ok else "blocked: %s" % msg
 
@@ -315,27 +439,44 @@ class CloudBridge(threading.Thread):
             return "ok: volumes updated"
 
         if action == "announce":
+            if is_night and cmd_doc.get("nightOverride") is not True:
+                store.log_event("blocked", "remote", "announce", "night announcement requires nightOverride")
+                return "blocked: night lock override required"
+            now_mono = time.monotonic()
+            while self._announce_times and now_mono - self._announce_times[0] > 300.0:
+                self._announce_times.popleft()
+            if len(self._announce_times) >= 3:
+                return "blocked: rate limit (announce)"
             b64 = str(cmd_doc.get("audioBase64") or "").strip()
-            if not b64:
-                return "error: missing audioBase64"
+            if not b64 or len(b64) > 750000:
+                return "error: missing or oversized audioBase64"
             try:
-                wav_bytes = base64.b64decode(b64)
+                wav_bytes = base64.b64decode(b64, validate=True)
             except Exception as exc:
                 return "error: invalid base64 (%s)" % exc
+            if not _valid_announcement_wav(wav_bytes):
+                return "error: invalid WAV PCM format/duration"
+            self._announce_times.append(now_mono)
             with_chime = bool(cmd_doc.get("withChime", True))
             vol = cmd_doc.get("volume")
             ok, msg = self._engine.play_announcement(
                 wav_bytes, settings, with_chime=with_chime, volume=vol, label="Sesli Anons (Pano)"
             )
-            # Clear the audio payload immediately so Firestore doc stays tiny
+            # Clear the audio payload immediately with strict field mask for rules v8
             try:
-                self._patch_doc(cfg, token, "bell_bridge/command", {
-                    "cmdId": cmd_id,
-                    "action": "announce_consumed",
-                    "audioBase64": "",
-                    "viewerActiveUntil": int(cmd_doc.get("viewerActiveUntil") or 0),
-                    "consumedAt": now_ms,
-                })
+                self._patch_doc(
+                    cfg,
+                    token,
+                    "bell_bridge/command",
+                    {
+                        "cmdId": cmd_id,
+                        "action": "announce_consumed",
+                        "audioBase64": "",
+                        "viewerActiveUntil": int(cmd_doc.get("viewerActiveUntil") or 0),
+                        "consumedAt": now_ms,
+                    },
+                    mask_fields=["cmdId", "action", "audioBase64", "viewerActiveUntil", "consumedAt"],
+                )
             except Exception:
                 pass
             return "ok: announcement playing" if ok else ("error: " + msg)
