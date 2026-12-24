@@ -8,11 +8,12 @@ Architecture & Safeguards:
     - On startup (`_boot_sync = True`), records any existing `cmdId` in `bell_bridge/command`
       without executing it. Starting or restarting Zil v3 NEVER plays a leftover command.
     - Commands carry a strict 25-second TTL (`expiresAt`); stale commands are discarded.
-  * Free-tier quota protection (< 10,000 reads/day out of 50,000 free daily quota):
+  * Free-tier quota protection (about 21,600 reads/day out of 50,000 free daily quota):
     - 1.0s Turbo polling while the owner has the Pano `🔔 Zil & Anons` tab open
       (`viewerActiveUntil > now_ms`).
-    - 4.0s Normal polling during school hours (07:30 - 17:30, Mon - Sat).
-    - 30.0s Idle polling at night (17:30 - 07:30) and on Sundays.
+    - 4.0s Normal polling around the clock. The school boards pupils, so a siren must
+      also start within seconds at night and on Sundays; a slower idle rate could
+      outlast the command TTL and drop the siren.
 """
 import base64
 import ctypes
@@ -489,15 +490,7 @@ class CloudBridge(threading.Thread):
         if viewer_until > now_ms:
             return 1.0, True
 
-        now = datetime.now()
-        # Sunday = 6
-        if now.weekday() == 6:
-            return 30.0, False
-        hhmm = now.hour * 60 + now.minute
-        # School hours: 07:30 (450) to 17:30 (1050)
-        if 450 <= hhmm <= 1050:
-            return 4.0, False
-        return 30.0, False
+        return 4.0, False
 
     def run(self):
         while not self._stop.is_set():
