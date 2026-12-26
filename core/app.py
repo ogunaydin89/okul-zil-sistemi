@@ -146,6 +146,7 @@ def main(show_panel=False, force_browser=False):
     server.Api.bridge = _bridge
     server.Api.reload_cb = reload_from_disk
 
+    threading.Thread(target=_engine.prepare, daemon=True, name="zil-sound").start()
     _sched.start()
     _bridge.start()
 

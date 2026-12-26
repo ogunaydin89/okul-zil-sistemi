@@ -78,6 +78,11 @@ class AudioEngine:
             self._ready = False
         return self._ready
 
+    def prepare(self):
+        """Open the sound card at start: the first bell must not wait for it."""
+        with self._lock:
+            return self._ensure()
+
     # ---- state -------------------------------------------------------
 
     def _busy(self):

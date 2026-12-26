@@ -28,7 +28,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
-from collections import deque
 from datetime import datetime
 
 from . import store
@@ -37,9 +36,6 @@ BRIDGE_CONFIG_PATH = os.path.join(store.DATA, "cloud_bridge.json")
 DEFAULT_PROJECT_ID = "sbay-ybo-pano"
 DEFAULT_API_KEY = "AIzaSyCDWOK-JqHH3e5a1_JvsiUtV5HU21zcwbc"
 
-NIGHT_START_MINUTES = 19 * 60          # 19:00
-NIGHT_END_MINUTES = 7 * 60 + 30        # 07:30
-ROUTINE_KEYS = {"student", "teacher", "exit", "anthem_only", "anthem_1min", "anthem_2min"}
 ALLOWED_ACTIONS = {"play", "stop", "set_enabled", "set_volumes", "announce"}
 
 
@@ -87,12 +83,6 @@ def _dpapi_unprotect(b64_cipher: str) -> str:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
     finally:
         kernel32.LocalFree(out_blob.pbData)
-
-
-def _is_night_hours(dt=None):
-    now = dt or datetime.now()
-    mins = now.hour * 60 + now.minute
-    return mins >= NIGHT_START_MINUTES or mins < NIGHT_END_MINUTES
 
 
 def _valid_announcement_wav(wav_bytes: bytes) -> bool:
@@ -226,8 +216,7 @@ class CloudBridge(threading.Thread):
         self._last_cmd_id = ""
         self._last_state_push = 0.0
         self._last_state_hash = ""
-        self._em_times = deque(maxlen=8)
-        self._announce_times = deque(maxlen=8)
+        self._cmd_version = ""
         self.connected = False
         self.last_error = ""
         self.last_poll_iso = None
@@ -304,16 +293,20 @@ class CloudBridge(threading.Thread):
         )
         try:
             with urllib.request.urlopen(req, timeout=10, context=self._ssl_ctx) as resp:
-                return _from_fs_doc(json.loads(resp.read().decode("utf-8")))
+                doc = json.loads(resp.read().decode("utf-8"))
+                self._cmd_version = str(doc.get("updateTime") or "")
+                return _from_fs_doc(doc)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return {}
             raise
 
-    def _patch_doc(self, cfg, token, doc_path, fields_dict, mask_fields=None):
+    def _patch_doc(self, cfg, token, doc_path, fields_dict, mask_fields=None, version=""):
         url = self._doc_url(cfg, doc_path)
         if mask_fields:
             qs = "&".join("updateMask.fieldPaths=" + urllib.parse.quote(f) for f in mask_fields)
+            if version:
+                qs += "&currentDocument.updateTime=" + urllib.parse.quote(version)
             url = url + "?" + qs
         payload = {"fields": {k: _to_fs_val(v) for k, v in fields_dict.items()}}
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -391,26 +384,11 @@ class CloudBridge(threading.Thread):
         if action not in ALLOWED_ACTIONS:
             return "ignored: " + action
         settings = self._get_settings() or {}
-        now_dt = datetime.now()
-        is_night = _is_night_hours(now_dt)
 
         if action == "play":
             key = str(cmd_doc.get("key") or "").strip()
             if key not in store.SOUND_KINDS:
                 return "error: unknown key %s" % key
-            if is_night and key in ROUTINE_KEYS:
-                store.log_event("blocked", "remote", key, "night lock blocked routine bell")
-                return "blocked: night lock (19:00-07:30)"
-            if key.startswith("em_"):
-                if is_night and cmd_doc.get("nightOverride") is not True:
-                    store.log_event("blocked", "remote", key, "night emergency requires nightOverride")
-                    return "blocked: night lock override required"
-                now_mono = time.monotonic()
-                while self._em_times and now_mono - self._em_times[0] > 60.0:
-                    self._em_times.popleft()
-                if len(self._em_times) >= 1:
-                    return "blocked: rate limit (em_*)"
-                self._em_times.append(now_mono)
             ok, msg = self._engine.play(key, settings, source="pano-remote")
             return "ok: %s (%s)" % (key, msg) if ok else "blocked: %s" % msg
 
@@ -440,14 +418,6 @@ class CloudBridge(threading.Thread):
             return "ok: volumes updated"
 
         if action == "announce":
-            if is_night and cmd_doc.get("nightOverride") is not True:
-                store.log_event("blocked", "remote", "announce", "night announcement requires nightOverride")
-                return "blocked: night lock override required"
-            now_mono = time.monotonic()
-            while self._announce_times and now_mono - self._announce_times[0] > 300.0:
-                self._announce_times.popleft()
-            if len(self._announce_times) >= 3:
-                return "blocked: rate limit (announce)"
             b64 = str(cmd_doc.get("audioBase64") or "").strip()
             if not b64 or len(b64) > 750000:
                 return "error: missing or oversized audioBase64"
@@ -457,32 +427,38 @@ class CloudBridge(threading.Thread):
                 return "error: invalid base64 (%s)" % exc
             if not _valid_announcement_wav(wav_bytes):
                 return "error: invalid WAV PCM format/duration"
-            self._announce_times.append(now_mono)
             with_chime = bool(cmd_doc.get("withChime", True))
             vol = cmd_doc.get("volume")
             ok, msg = self._engine.play_announcement(
                 wav_bytes, settings, with_chime=with_chime, volume=vol, label="Sesli Anons (Pano)"
             )
-            # Clear the audio payload immediately with strict field mask for rules v8
-            try:
-                self._patch_doc(
-                    cfg,
-                    token,
-                    "bell_bridge/command",
-                    {
-                        "cmdId": cmd_id,
-                        "action": "announce_consumed",
-                        "audioBase64": "",
-                        "viewerActiveUntil": int(cmd_doc.get("viewerActiveUntil") or 0),
-                        "consumedAt": now_ms,
-                    },
-                    mask_fields=["cmdId", "action", "audioBase64", "viewerActiveUntil", "consumedAt"],
-                )
-            except Exception:
-                pass
             return "ok: announcement playing" if ok else ("error: " + msg)
 
         return "ignored: " + action
+
+    def _clear_audio(self, cfg, token, cmd_doc):
+        """Take a recording out of the command once it is dealt with, played or not.
+
+        Otherwise every poll downloads it again. Only the document that was read
+        is changed: a newer command that arrived meanwhile is never overwritten.
+        """
+        if not cmd_doc.get("audioBase64"):
+            return
+        try:
+            self._patch_doc(
+                cfg, token, "bell_bridge/command",
+                {
+                    "cmdId": str(cmd_doc.get("cmdId") or ""),
+                    "action": "announce_consumed",
+                    "audioBase64": "",
+                    "viewerActiveUntil": int(cmd_doc.get("viewerActiveUntil") or 0),
+                    "consumedAt": int(time.time() * 1000),
+                },
+                mask_fields=["cmdId", "action", "audioBase64", "viewerActiveUntil", "consumedAt"],
+                version=self._cmd_version,
+            )
+        except Exception:
+            pass                                    # tried again with the next poll
 
     def _compute_sleep_interval(self, cmd_doc):
         now_ms = int(time.time() * 1000)
@@ -516,6 +492,7 @@ class CloudBridge(threading.Thread):
 
                 sleep_sec, turbo = self._compute_sleep_interval(cmd_doc)
                 result = self._execute_command(cfg, token, cmd_doc)
+                self._clear_audio(cfg, token, cmd_doc)
                 was_boot = self._boot_sync
                 self._boot_sync = False
 
