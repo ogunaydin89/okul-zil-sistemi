@@ -148,3 +148,9 @@ MEB çalışma takvimi ve resmî tatiller **Özel Günler** sekmesinde hazır:
 | Panel açılmıyor | Tepsi simgesi duruyor mu? Port 8765 meşgulse 8766+ denenir |
 | Ne zaman çaldığını görmek | **Kayıt** sekmesi (`data/ring-log.jsonl`) |
 | Ses aygıtı hatası | Panelde kırmızı uyarı şeridi çıkar |
+
+---
+
+## Lisans
+
+MIT © Ogün Aydın ([ogunaydin89](https://github.com/ogunaydin89)). Bkz. [LICENSE](LICENSE).
